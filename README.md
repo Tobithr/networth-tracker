@@ -13,8 +13,8 @@ Just download the ZIP for your operating system, unzip it, and launch:
    *(If Windows SmartScreen appears on the first run, click **More info** → **Run anyway**.)*
 4. Your browser opens automatically at `http://127.0.0.1:3847`. Close the terminal window when you're done.
 
-### macOS
-1. **[Download NetWorth-Tracker-Mac.zip](https://github.com/Tobithr/networth-tracker/raw/main/NetWorth-Tracker-Mac.zip)** *(requires [Node.js](https://nodejs.org/) installed)*
+### macOS (No installation required)
+1. **[Download NetWorth-Tracker-Mac.zip](https://github.com/Tobithr/networth-tracker/raw/main/NetWorth-Tracker-Mac.zip)** *(portable — includes Node.js for Apple Silicon & Intel Macs, nothing to install)*
 2. Double-click the ZIP file to unzip it.
 3. Open the extracted `NetWorth-Tracker` folder and double-click **`start.command`**
    *(If macOS blocks it on the first run, right-click `start.command` → **Open**.)*
