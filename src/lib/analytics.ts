@@ -13,6 +13,7 @@ import type {
   NetWorthPoint,
   Portfolio,
   PricePoint,
+  ShareSnapshot,
   TimeRange,
   ValuationEntry,
 } from '../types';
@@ -34,17 +35,63 @@ export function getGoldGrams(asset: Asset): number {
   return asset.goldUnit === 'oz' ? w * TROY_OZ_TO_GRAMS : w;
 }
 
+export function sortShareHistory(history: ShareSnapshot[] | undefined): ShareSnapshot[] {
+  if (!history || history.length === 0) return [];
+  return [...history].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+export function getPreHistoryBaseShares(
+  history: ShareSnapshot[] | undefined,
+  fallbackShares = 0
+): number {
+  const sorted = sortShareHistory(history);
+  if (sorted.length === 0) return fallbackShares;
+  const first = sorted[0];
+  if (first.deltaShares !== undefined && Number.isFinite(first.deltaShares)) {
+    return Math.max(0, Number((first.shares - first.deltaShares).toFixed(8)));
+  }
+  return 0;
+}
+
+export function recomputeShareHistory(
+  entries: ShareSnapshot[],
+  baseShares: number
+): { history: ShareSnapshot[]; latestShares: number } {
+  const sorted = sortShareHistory(entries);
+  let running = Math.max(0, baseShares);
+  const recomputed = sorted.map((entry) => {
+    let nextShares: number;
+    let delta: number;
+    if (entry.deltaShares !== undefined && Number.isFinite(entry.deltaShares)) {
+      nextShares = Math.max(0, Number((running + entry.deltaShares).toFixed(8)));
+      delta = Number((nextShares - running).toFixed(8));
+    } else {
+      nextShares = Math.max(0, Number(entry.shares.toFixed(8)));
+      delta = Number((nextShares - running).toFixed(8));
+    }
+    running = nextShares;
+    return {
+      ...entry,
+      shares: nextShares,
+      deltaShares: delta,
+    };
+  });
+  return {
+    history: recomputed,
+    latestShares: Number(running.toFixed(8)),
+  };
+}
+
 export function getMarketQuantityAtDate(asset: Asset, dateStr: string): number {
   if (asset.type === 'gold') {
     return getGoldGrams(asset);
   }
-  const history = asset.shareHistory;
-  if (!history || history.length === 0) {
+  const sorted = sortShareHistory(asset.shareHistory);
+  if (sorted.length === 0) {
     return asset.shares ?? 0;
   }
-  const sorted = [...history].sort((a, b) => a.date.localeCompare(b.date));
   if (dateStr < sorted[0].date) {
-    return 0;
+    return getPreHistoryBaseShares(sorted, 0);
   }
   let shares = sorted[0].shares;
   for (const snap of sorted) {
@@ -52,6 +99,30 @@ export function getMarketQuantityAtDate(asset: Asset, dateStr: string): number {
     else break;
   }
   return shares;
+}
+
+function getDividendReinvestmentFactor(
+  asset: Asset,
+  startDate: string,
+  endDate: string
+): number {
+  const sorted = sortShareHistory(asset.shareHistory);
+  if (sorted.length === 0) return 1;
+  let factor = 1;
+  let prevShares = getPreHistoryBaseShares(sorted, 0);
+  for (const snap of sorted) {
+    if (
+      snap.eventType === 'dividend' &&
+      snap.date > startDate &&
+      snap.date <= endDate &&
+      prevShares > 0 &&
+      snap.shares > prevShares
+    ) {
+      factor *= snap.shares / prevShares;
+    }
+    prevShares = snap.shares;
+  }
+  return factor;
 }
 
 function parseDateMs(dateStr: string): number {
@@ -292,8 +363,11 @@ export function computeAssetSummaries(
       let periodStartValue: number | null = null;
 
       if (baseUnitPrice !== null && startUnitPrice !== null && startUnitPrice > 0) {
-        periodChangePct = ((baseUnitPrice - startUnitPrice) / startUnitPrice) * 100;
-        periodStartValue = quantity * startUnitPrice;
+        const divFactor = effectiveStartDate
+          ? getDividendReinvestmentFactor(asset, effectiveStartDate, today)
+          : 1;
+        periodChangePct = ((baseUnitPrice * divFactor - startUnitPrice) / startUnitPrice) * 100;
+        periodStartValue = (quantity / divFactor) * startUnitPrice;
         periodChangeAbs = currentValue - periodStartValue;
       }
 

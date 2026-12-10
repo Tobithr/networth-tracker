@@ -8,7 +8,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { CalendarPlus, Plus, Save, Trash2, X } from 'lucide-react';
+import { CalendarPlus, Plus, Repeat, Save, Trash2, X } from 'lucide-react';
 import type {
   Asset,
   AssetGroup,
@@ -16,6 +16,8 @@ import type {
   CurrencyCode,
   GoldUnit,
   MarketDataState,
+  ShareEventType,
+  ShareSnapshot,
   TimeRange,
   ValuationEntry,
 } from '../types';
@@ -24,8 +26,12 @@ import {
   getAssetMarketSymbol,
   getFxRateAtDate,
   getGoldGrams,
+  getMarketQuantityAtDate,
+  getPreHistoryBaseShares,
   getRangeStartDate,
   isMarketTrackedAsset,
+  recomputeShareHistory,
+  sortShareHistory,
   sortValuations,
 } from '../lib/analytics';
 import {
@@ -35,6 +41,7 @@ import {
   formatDateShort,
   formatMoney,
   formatPercent,
+  formatShares,
   formatTickerBadge,
   todayIso,
 } from '../lib/format';
@@ -86,6 +93,14 @@ export function AssetDetailModal({
   const [newValContrib, setNewValContrib] = useState('');
   const [newValNote, setNewValNote] = useState('');
 
+  // Share / dividend reinvestment inline form (ETFs & Funds)
+  const [shareEventType, setShareEventType] = useState<'dividend' | 'buy' | 'sell'>('dividend');
+  const [shareInputMode, setShareInputMode] = useState<'delta' | 'total'>('delta');
+  const [newShareDate, setNewShareDate] = useState(todayIso());
+  const [newShareQty, setNewShareQty] = useState('');
+  const [newShareCash, setNewShareCash] = useState('');
+  const [newShareNote, setNewShareNote] = useState('');
+
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   // Build individual asset chart data
@@ -105,17 +120,19 @@ export function AssetDetailModal({
       const filtered = quote.history.filter((p) => p.date >= startDate);
       const list = filtered.length >= 2 ? filtered : quote.history;
       const showYear = list.length > 260;
-      const qty = asset.type === 'gold' ? getGoldGrams(asset) : (asset.shares ?? 1);
       const step = Math.max(1, Math.floor(list.length / 140));
       const sampled = list.filter((_, idx) => idx % step === 0 || idx === list.length - 1);
       return sampled.map((pt) => {
         const fx = getFxRateAtDate(quote.currency, currency, pt.date, market.fx);
         const unitBase = pt.close * fx;
+        const qtyAtDate =
+          asset.type === 'gold' ? getGoldGrams(asset) : getMarketQuantityAtDate(asset, pt.date);
         return {
           date: pt.date,
           label: formatChartDate(pt.date, showYear),
-          value: Number((unitBase * qty).toFixed(2)),
+          value: Number((unitBase * qtyAtDate).toFixed(2)),
           unitPrice: Number(unitBase.toFixed(2)),
+          sharesAtDate: asset.type === 'gold' ? undefined : qtyAtDate,
         };
       });
     }
@@ -134,8 +151,14 @@ export function AssetDetailModal({
   const meta = ASSET_TYPE_META[asset.type];
   const accent = asset.color || meta.color;
   const isLive = isMarketTrackedAsset(asset);
+  const isShareTracked = asset.type === 'etf' || asset.type === 'fund';
   const badge = formatTickerBadge(asset.ticker);
   const sortedVals = sortValuations(asset.valuations);
+  const sortedShareHistory = sortShareHistory(asset.shareHistory);
+  const currentSharesNum = asset.shares ?? 0;
+  const totalReinvestedShares = sortedShareHistory
+    .filter((s) => s.eventType === 'dividend' && (s.deltaShares ?? 0) > 0)
+    .reduce((sum, s) => sum + (s.deltaShares ?? 0), 0);
   const assignedGroup = groups.find((g) => g.id === asset.groupId) || null;
 
   const handleSaveDetails = (e: React.FormEvent) => {
@@ -162,6 +185,19 @@ export function AssetDetailModal({
       const parsedShares = Number(shares.replace(',', '.'));
       if (Number.isFinite(parsedShares) && parsedShares >= 0) {
         updated.shares = parsedShares;
+        if (asset.shareHistory && asset.shareHistory.length > 0 && parsedShares !== (asset.shares ?? 0)) {
+          const baseShares = getPreHistoryBaseShares(asset.shareHistory, asset.shares ?? 0);
+          const manualEntry: ShareSnapshot = {
+            id: `sh-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            date: todayIso(),
+            shares: parsedShares,
+            deltaShares: Number((parsedShares - (asset.shares ?? 0)).toFixed(8)),
+            eventType: 'snapshot',
+            note: 'Manual share update',
+          };
+          const { history } = recomputeShareHistory([...asset.shareHistory, manualEntry], baseShares);
+          updated.shareHistory = history;
+        }
       }
       const parsedInv = totalInvested.trim() ? Number(totalInvested.replace(',', '.')) : undefined;
       updated.totalInvested =
@@ -206,6 +242,134 @@ export function AssetDetailModal({
   const handleRemoveValuation = (valId: string) => {
     const nextVals = (asset.valuations || []).filter((v) => v.id !== valId);
     onUpdateAsset({ ...asset, valuations: nextVals });
+  };
+
+  // Preview resulting shares for the inline share event form
+  const parsedShareInput = Number(newShareQty.replace(',', '.'));
+  const sharePreview = (() => {
+    if (!newShareQty.trim() || !Number.isFinite(parsedShareInput) || parsedShareInput < 0) {
+      return null;
+    }
+    if (shareInputMode === 'total') {
+      const delta = Number((parsedShareInput - currentSharesNum).toFixed(6));
+      return { delta, nextTotal: parsedShareInput };
+    }
+    if (parsedShareInput === 0) return null;
+    const signedDelta = shareEventType === 'sell' ? -parsedShareInput : parsedShareInput;
+    const nextTotal = Math.max(0, Number((currentSharesNum + signedDelta).toFixed(6)));
+    return { delta: Number((nextTotal - currentSharesNum).toFixed(6)), nextTotal };
+  })();
+
+  const handleAddShareEvent = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newShareDate || !sharePreview) return;
+    if (shareInputMode === 'delta' && sharePreview.delta === 0) return;
+
+    const parsedCash = newShareCash.trim() ? Number(newShareCash.replace(',', '.')) : undefined;
+    const cashAmount =
+      parsedCash !== undefined && Number.isFinite(parsedCash) && parsedCash > 0
+        ? parsedCash
+        : undefined;
+
+    const baseShares =
+      sortedShareHistory.length > 0
+        ? getPreHistoryBaseShares(sortedShareHistory, currentSharesNum)
+        : currentSharesNum;
+
+    const entry: ShareSnapshot = {
+      id: `sh-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      date: newShareDate,
+      shares: sharePreview.nextTotal,
+      deltaShares: sharePreview.delta,
+      eventType: shareEventType,
+      cashAmount,
+      note: newShareNote.trim() || undefined,
+    };
+
+    const { history, latestShares } = recomputeShareHistory(
+      [...sortedShareHistory, entry],
+      baseShares
+    );
+
+    let nextTotalInvested = asset.totalInvested;
+    if (cashAmount !== undefined) {
+      if (shareEventType === 'buy') {
+        nextTotalInvested = Number(((asset.totalInvested ?? 0) + cashAmount).toFixed(2));
+      } else if (shareEventType === 'sell' && asset.totalInvested !== undefined) {
+        const reduced = Number((asset.totalInvested - cashAmount).toFixed(2));
+        nextTotalInvested = reduced > 0 ? reduced : undefined;
+      }
+      // For 'dividend', totalInvested stays unchanged so reinvested dividends count as return!
+    }
+
+    onUpdateAsset({
+      ...asset,
+      shares: latestShares,
+      shareHistory: history,
+      totalInvested: nextTotalInvested,
+    });
+
+    setShares(String(latestShares));
+    setTotalInvested(nextTotalInvested !== undefined ? String(nextTotalInvested) : '');
+    setNewShareQty('');
+    setNewShareCash('');
+    setNewShareNote('');
+  };
+
+  const handleRemoveShareEvent = (entryId: string) => {
+    const removed = sortedShareHistory.find((s) => s.id === entryId);
+    const remaining = sortedShareHistory.filter((s) => s.id !== entryId);
+    const baseShares = getPreHistoryBaseShares(sortedShareHistory, currentSharesNum);
+
+    let nextShares = baseShares;
+    let nextHistory: ShareSnapshot[] | undefined = undefined;
+    if (remaining.length > 0) {
+      const recomputed = recomputeShareHistory(remaining, baseShares);
+      nextShares = recomputed.latestShares;
+      nextHistory = recomputed.history;
+    }
+
+    let nextTotalInvested = asset.totalInvested;
+    if (removed?.cashAmount && removed.cashAmount > 0) {
+      if (removed.eventType === 'buy' && asset.totalInvested !== undefined) {
+        const reverted = Number((asset.totalInvested - removed.cashAmount).toFixed(2));
+        nextTotalInvested = reverted > 0 ? reverted : undefined;
+      } else if (removed.eventType === 'sell') {
+        nextTotalInvested = Number(((asset.totalInvested ?? 0) + removed.cashAmount).toFixed(2));
+      }
+    }
+
+    onUpdateAsset({
+      ...asset,
+      shares: nextShares,
+      shareHistory: nextHistory,
+      totalInvested: nextTotalInvested,
+    });
+
+    setShares(String(nextShares));
+    setTotalInvested(nextTotalInvested !== undefined ? String(nextTotalInvested) : '');
+  };
+
+  const EVENT_META: Record<
+    ShareEventType,
+    { label: string; badgeClass: string }
+  > = {
+    dividend: {
+      label: 'Dividend',
+      badgeClass: 'bg-emerald-500/15 text-emerald-400',
+    },
+    buy: {
+      label: 'Buy',
+      badgeClass: 'bg-sky-500/15 text-sky-400',
+    },
+    sell: {
+      label: 'Sell',
+      badgeClass: 'bg-rose-500/15 text-rose-400',
+    },
+    snapshot: {
+      label: 'Update',
+      badgeClass: 'bg-slate-500/15 text-slate-400',
+    },
   };
 
   const inputClass = `w-full rounded-xl border px-3 py-2 text-sm outline-none transition ${
@@ -424,6 +588,12 @@ export function AssetDetailModal({
                                   : `Unit price: ${formatMoney(pt.unitPrice, currency)}`}
                               </div>
                             )}
+                            {pt.sharesAtDate !== undefined && sortedShareHistory.length > 0 && (
+                              <div className="text-[11px] text-slate-500 tabular-nums">
+                                {formatShares(pt.sharesAtDate)}{' '}
+                                {asset.type === 'fund' ? 'units' : 'shares'}
+                              </div>
+                            )}
                           </div>
                         );
                       }}
@@ -439,6 +609,252 @@ export function AssetDetailModal({
                   </AreaChart>
                 </ResponsiveContainer>
               </div>
+            </div>
+          )}
+
+          {/* Share & Dividend Reinvestment Manager for ETFs & Funds */}
+          {isShareTracked && (
+            <div
+              className={`rounded-xl border p-4 ${
+                isDark ? 'border-slate-800 bg-slate-950/50' : 'border-slate-200 bg-slate-50'
+              }`}
+            >
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold">
+                  <Repeat className="h-4 w-4 text-emerald-400" />
+                  <span>
+                    Shares &amp; Dividend Reinvestments
+                    {sortedShareHistory.length > 0 ? ` (${sortedShareHistory.length})` : ''}
+                  </span>
+                </div>
+                {totalReinvestedShares > 0 && (
+                  <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-400 tabular-nums">
+                    +{formatShares(totalReinvestedShares)} reinvested
+                  </span>
+                )}
+              </div>
+
+              {/* Event type selector + input mode */}
+              <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div
+                  className={`inline-flex rounded-lg border p-0.5 text-[11px] ${
+                    isDark ? 'border-slate-800 bg-slate-950' : 'border-slate-200 bg-white'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setShareEventType('dividend')}
+                    className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                      shareEventType === 'dividend'
+                        ? 'bg-emerald-500 text-slate-950'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Dividend Reinvestment
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShareEventType('buy')}
+                    className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                      shareEventType === 'buy'
+                        ? 'bg-sky-500 text-slate-950'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Buy / Sparplan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShareEventType('sell')}
+                    className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                      shareEventType === 'sell'
+                        ? 'bg-rose-500 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Sell
+                  </button>
+                </div>
+
+                <div
+                  className={`inline-flex rounded-lg border p-0.5 text-[11px] ${
+                    isDark ? 'border-slate-800 bg-slate-950' : 'border-slate-200 bg-white'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setShareInputMode('delta')}
+                    className={`rounded-md px-2 py-1 font-medium transition ${
+                      shareInputMode === 'delta'
+                        ? isDark
+                          ? 'bg-slate-800 text-white'
+                          : 'bg-slate-100 text-slate-900'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {shareEventType === 'sell' ? '− Shares' : '+ Shares'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShareInputMode('total')}
+                    className={`rounded-md px-2 py-1 font-medium transition ${
+                      shareInputMode === 'total'
+                        ? isDark
+                          ? 'bg-slate-800 text-white'
+                          : 'bg-slate-100 text-slate-900'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    New Total
+                  </button>
+                </div>
+              </div>
+
+              <p className="mb-3 text-[11px] text-slate-400">
+                {shareEventType === 'dividend'
+                  ? 'Logs reinvested dividend shares on the exact date without changing Total Invested, so returns & history include dividends.'
+                  : shareEventType === 'buy'
+                    ? 'Logs newly bought shares and optionally adds the purchase cost to Total Invested.'
+                    : 'Logs sold shares and optionally reduces Total Invested.'}
+              </p>
+
+              <form onSubmit={handleAddShareEvent} className="space-y-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                  <input
+                    type="date"
+                    value={newShareDate}
+                    onChange={(e) => setNewShareDate(e.target.value)}
+                    className={`${inputClass} sm:col-span-3`}
+                    required
+                  />
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={newShareQty}
+                    onChange={(e) => setNewShareQty(e.target.value)}
+                    placeholder={
+                      shareInputMode === 'total'
+                        ? `New total (${formatShares(currentSharesNum)})`
+                        : shareEventType === 'sell'
+                          ? 'Sold shares'
+                          : 'Added shares'
+                    }
+                    className={`${inputClass} sm:col-span-3`}
+                    required
+                  />
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={newShareCash}
+                    onChange={(e) => setNewShareCash(e.target.value)}
+                    placeholder={
+                      shareEventType === 'dividend'
+                        ? `Dividend (${currency}, opt)`
+                        : shareEventType === 'buy'
+                          ? `Cost (${currency}, opt)`
+                          : `Proceeds (${currency}, opt)`
+                    }
+                    className={`${inputClass} sm:col-span-3`}
+                  />
+                  <button
+                    type="submit"
+                    disabled={!sharePreview}
+                    className={`inline-flex items-center justify-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold transition disabled:opacity-40 sm:col-span-3 ${
+                      shareEventType === 'dividend'
+                        ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                        : shareEventType === 'buy'
+                          ? 'bg-sky-500 text-slate-950 hover:bg-sky-400'
+                          : 'bg-rose-500 text-white hover:bg-rose-400'
+                    }`}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {shareEventType === 'dividend'
+                      ? 'Add Dividend'
+                      : shareEventType === 'buy'
+                        ? 'Add Buy'
+                        : 'Add Sell'}
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <input
+                    type="text"
+                    value={newShareNote}
+                    onChange={(e) => setNewShareNote(e.target.value)}
+                    placeholder="Optional note (e.g. Q4 Dividend, Monthly Sparplan)"
+                    className={`${inputClass} sm:max-w-xs`}
+                  />
+                  {sharePreview && (
+                    <span className="text-[11px] font-medium text-slate-400 tabular-nums">
+                      {formatShares(currentSharesNum)} →{' '}
+                      <strong className={isDark ? 'text-slate-100' : 'text-slate-900'}>
+                        {formatShares(sharePreview.nextTotal)}
+                      </strong>{' '}
+                      ({sharePreview.delta >= 0 ? '+' : ''}
+                      {formatShares(sharePreview.delta)})
+                    </span>
+                  )}
+                </div>
+              </form>
+
+              {sortedShareHistory.length > 0 && (
+                <div className="mt-4 max-h-48 divide-y divide-slate-800/50 overflow-y-auto text-xs">
+                  {[...sortedShareHistory].reverse().map((entry) => {
+                    const evMeta = EVENT_META[entry.eventType || 'snapshot'];
+                    const delta = entry.deltaShares;
+                    return (
+                      <div
+                        key={entry.id}
+                        className="flex items-center justify-between gap-3 py-2.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold">{formatDateShort(entry.date)}</span>
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase ${evMeta.badgeClass}`}
+                            >
+                              {evMeta.label}
+                            </span>
+                            {entry.cashAmount !== undefined && (
+                              <span className="text-slate-400 tabular-nums">
+                                {formatMoney(entry.cashAmount, currency)}
+                              </span>
+                            )}
+                            {entry.note && (
+                              <span className="truncate text-slate-400">• {entry.note}</span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-3 tabular-nums">
+                          {delta !== undefined && delta !== 0 && (
+                            <span
+                              className={`font-semibold ${
+                                delta > 0 ? 'text-emerald-400' : 'text-rose-400'
+                              }`}
+                            >
+                              {delta > 0 ? '+' : ''}
+                              {formatShares(delta)}
+                            </span>
+                          )}
+                          <span className="text-slate-400">
+                            {formatShares(entry.shares)} total
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveShareEvent(entry.id)}
+                            title="Remove entry"
+                            className="rounded p-1 text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 

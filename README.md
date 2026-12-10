@@ -25,6 +25,7 @@ Just download the ZIP for your operating system, unzip it, and launch:
 ## Features
 
 - **Live ETF, Fund & Gold Prices**: Search European or US ETFs & funds by **ISIN**, **WKN**, **ticker** (e.g. `VWCE.DE`, `EUNL.DE`, `VOO`), or name, plus live physical gold pricing. Prices and 5-year history convert automatically to `EUR`, `USD`, `CHF`, or `GBP`.
+- **Dividend Reinvestments & Share History**: Log reinvested dividend shares (DRIP), savings-plan buys, or sells by date right inside any ETF/Fund position so both historical charts and period returns accurately include reinvested dividends.
 - **Annual Insurance & Manual Assets**: Log periodic statements with optional cumulative contributions, automatic **annual update reminders**, and smooth linear or step-function chart interpolation.
 - **Interactive Analytics**:
   - **Top KPI Bar** with quick-swap net worth change timeframes (`1D`, `3D`, `1W`, `1M`, `1Y`, `ALL`)

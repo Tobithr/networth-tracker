@@ -40,10 +40,15 @@ export interface ValuationEntry {
   note?: string;
 }
 
+export type ShareEventType = 'dividend' | 'buy' | 'sell' | 'snapshot';
+
 export interface ShareSnapshot {
   id: string;
   date: string; // YYYY-MM-DD
-  shares: number;
+  shares: number; // Total shares held after this event
+  deltaShares?: number; // Signed change in shares (+ for dividend/buy, - for sell)
+  eventType?: ShareEventType;
+  cashAmount?: number; // Optional EUR/base amount (dividend payout, buy cost, or sell proceeds)
   note?: string;
 }
 
